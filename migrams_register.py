@@ -3,7 +3,7 @@ import pandas as pd
 from playwright.sync_api import sync_playwright
 
 EXCEL_FILE = "passports.xlsx"
-AUTO_SUBMIT = True  # প্রয়োজনে যাচাইয়ের সময় False করে দেখতে পারেন
+AUTO_SUBMIT = True  # প্রয়োজনে যাচাইয়ের সময় False করে দেখতে পারেন
 RETRY_FAILED = True  # True থাকলে FAILED থাকা রো-গুলোও আবার চেষ্টা করবে
 
 REQUIRED_FIELDS = [
@@ -249,14 +249,15 @@ def auto_close_all_modals(page):
     return closed_any
 
 
-def evaluate_submit_result(page):
+def evaluate_submit_result(page, passport_no):
     """
-    সাবমিটের পর সত্যিকারের এরর বা সাকসেস নির্ণয় করে (পেজের স্থায়ী ব্যানারকে এরর ধরে না)।
-    রিটার্ন: (is_success, status_text)
+    শুধুমাত্র সত্যিকারের সাকসেস হলেই 'DONE' দেয়; কোনো এরর/ভ্যালিডেশন থাকলে বা
+    সাকসেসের স্পষ্ট প্রমাণ না পেলে 'FAILED' দেয়।
     """
     try:
-        page.wait_for_timeout(800)
+        page.wait_for_timeout(900)
 
+        # ১. দৃশ্যমান সব এরর/ভ্যালিডেশন মেসেজ চেক করা
         modal_texts = []
         modals = page.locator(".modal:visible, [role='dialog']:visible, .swal2-popup:visible, [class*='toast' i]:visible")
         for i in range(modals.count()):
@@ -273,26 +274,40 @@ def evaluate_submit_result(page):
             auto_close_all_modals(page)
             return False, "FAILED: Already registered"
 
-        if any(k in combined_modal for k in ["success", "successfully", "created", "registered"]):
-            auto_close_all_modals(page)
-            return True, "DONE"
+        # পেজে থাকা লাল/ভ্যালিডেশন টেক্সট (যেমন: "Worker cannot apply less than 3 months from Date of Birth")
+        red_or_err = page.locator(
+            ".alert-danger:visible, .text-danger:visible, .help-block:visible, .error:visible, .invalid-feedback:visible, [style*='color: red' i], [style*='color:#' i]"
+        )
+        for i in range(red_or_err.count()):
+            err_txt = (red_or_err.nth(i).inner_text() or "").strip()
+            if err_txt and len(err_txt) > 3:
+                low = err_txt.lower()
+                if "passport validity must be at least 19 months" in low and len(err_txt) < 95:
+                    continue
+                if "cannot apply" in low or "invalid" in low or "required" in low or "already" in low or "expired" in low or "error" in low:
+                    auto_close_all_modals(page)
+                    return False, f"FAILED: {err_txt.replace(chr(10), ' ')[:45]}"
 
+        # ২. স্পষ্ট সাকসেস মেসেজ বা সাকসেস মোডাল আছে কি না দেখা
+        has_success_modal = any(
+            k in combined_modal for k in ["success", "successfully", "created", "registered", "saved"]
+        )
         auto_close_all_modals(page)
 
-        field_errors = page.locator(
-            ".alert-danger:visible, .text-danger:visible, .help-block:visible, .error:visible, .invalid-feedback:visible"
-        )
-        for i in range(field_errors.count()):
-            err_txt = (field_errors.nth(i).inner_text() or "").strip()
-            if err_txt and len(err_txt) > 2:
-                lower_err = err_txt.lower()
-                if "passport validity must be at least 19 months" in lower_err and len(err_txt) < 95:
-                    continue
-                if "already exists" in lower_err or "already exist" in lower_err:
-                    return False, "FAILED: Passport already exists"
-                return False, f"FAILED: {err_txt.replace(chr(10), ' ')[:45]}"
+        # সাকসেস মোডাল থাকলে বা পাসপোর্ট বক্স খালি হয়ে পরবর্তী ফর্মে গেলে সফল
+        passport_box = page.locator("input[name*='passport' i], input[id*='passport' i]").first
+        current_passport_val = ""
+        try:
+            if passport_box.count() > 0 and passport_box.is_visible():
+                current_passport_val = (passport_box.input_value() or "").strip()
+        except Exception:
+            pass
 
-        return True, "DONE"
+        if has_success_modal or current_passport_val != str(passport_no).strip():
+            return True, "DONE"
+
+        # সাকসেসের কোনো স্পষ্ট প্রমাণ না পেলে ভুলেও DONE দেওয়া হবে না
+        return False, "FAILED: Not submitted / validation error"
 
     except Exception as e:
         auto_close_all_modals(page)
@@ -404,21 +419,21 @@ with sync_playwright() as p:
             # ৩. সাবমিট, অটো-ক্লোজ ও স্ট্যাটাস আপডেট
             if AUTO_SUBMIT:
                 page.get_by_role("button", name="Create & Next").click(timeout=10000)
-                is_ok, final_status = evaluate_submit_result(page)
+                is_ok, final_status = evaluate_submit_result(page, passport)
 
                 df.at[idx, "Reg Status"] = final_status
                 save_excel_safe(df)
 
                 if is_ok:
-                    print(f" -> সম্পন্ন হয়েছে (DONE): {passport}")
+                    print(f" -> সম্পন্ন হয়েছে (DONE): {passport}")
                 else:
-                    print(f" -> রেজিস্ট্রেশন হয়নি ({passport}): {final_status} — পরেরটিতে যাচ্ছে।")
+                    print(f" -> রেজিস্ট্রেশন হয়নি ({passport}): {final_status} — পরেরটিতে যাচ্ছে।")
                     reset_btn = page.get_by_role("button", name="Reset")
                     if reset_btn.count() > 0:
                         reset_btn.first.click(force=True, timeout=5000)
                         page.wait_for_timeout(800)
             else:
-                print(" -> ফর্ম পূরণ হয়েছে (AUTO_SUBMIT=False থাকায় সাবমিট করা হয়নি)।")
+                print(" -> ফর্ম পূরণ হয়েছে (AUTO_SUBMIT=False থাকায় সাবমিট করা হয়নি)।")
                 break
 
         except Exception as e:
