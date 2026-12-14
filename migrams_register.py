@@ -1,8 +1,10 @@
+import re
 import pandas as pd
 from playwright.sync_api import sync_playwright
 
 EXCEL_FILE = "passports.xlsx"
-AUTO_SUBMIT = False  # প্রথমে False রেখে ১টি দেখে নিন; ঠিক থাকলে True করে দেবেন
+AUTO_SUBMIT = True  # প্রয়োজনে যাচাইয়ের সময় False করে দেখতে পারেন
+RETRY_FAILED = True  # True থাকলে FAILED থাকা রো-গুলোও আবার চেষ্টা করবে
 
 REQUIRED_FIELDS = [
     "Name",
@@ -18,6 +20,42 @@ REQUIRED_FIELDS = [
 df = pd.read_excel(EXCEL_FILE, dtype=str).fillna("")
 if "Reg Status" not in df.columns:
     df["Reg Status"] = ""
+
+
+def save_excel_safe(dataframe):
+    try:
+        dataframe.to_excel(EXCEL_FILE, index=False)
+    except PermissionError:
+        print(" -> WARNING: 'passports.xlsx' Excel-এ খোলা আছে! ফাইলটি বন্ধ করুন, কাজ চলতে থাকবে...")
+        dataframe.to_excel("passports_backup.xlsx", index=False)
+
+
+def normalize_dd_mm_yyyy(date_val):
+    s = str(date_val).strip()
+    if not s or s.lower() == "nan":
+        return ""
+    m_iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s.*)?$", s)
+    if m_iso:
+        yyyy, mm, dd = m_iso.groups()
+        return f"{int(dd):02d}/{int(mm):02d}/{yyyy}"
+
+    parts = re.findall(r"\d+", s)
+    if len(parts) == 3:
+        p0, p1, p2 = parts
+        if len(p0) == 4:
+            return f"{int(p2):02d}/{int(p1):02d}/{p0}"
+        yyyy = p2 if len(p2) == 4 else (f"20{p2}" if int(p2) <= 50 else f"19{p2}")
+        return f"{int(p0):02d}/{int(p1):02d}/{yyyy}"
+    return s
+
+
+def normalize_phone_number(phone_val):
+    digits = re.sub(r"\D", "", str(phone_val or "").strip())
+    if not digits:
+        return ""
+    if len(digits) == 10 and not digits.startswith("0"):
+        return "0" + digits
+    return digits
 
 
 def get_missing_required_fields(row):
@@ -36,25 +74,79 @@ def fill_text(locator, value):
     try:
         if locator.count() > 0:
             box = locator.first
+            box.scroll_into_view_if_needed(timeout=5000)
             box.click(force=True, timeout=5000)
             box.press("Control+a")
+            box.press("Backspace")
             box.fill(val)
     except Exception:
         pass
 
 
-def fill_date(locator, value):
-    val = str(value).strip()
-    if not val:
+def fill_date_box(box, raw_date):
+    formatted = normalize_dd_mm_yyyy(raw_date)
+    if not formatted:
         return
     try:
-        if locator.count() > 0:
-            box = locator.first
-            box.click(force=True, timeout=5000)
-            box.press("Control+a")
-            box.type(val, delay=30)
+        box.scroll_into_view_if_needed(timeout=5000)
+        box.click(force=True, timeout=5000)
+        box.press("Control+a")
+        box.press("Backspace")
+        box.type(formatted, delay=40)
+        box.press("Tab")
     except Exception:
         pass
+
+
+def fill_passport_twice(page, passport_no):
+    p_val = str(passport_no).strip()
+    if not p_val:
+        return
+
+    reenter = page.locator(
+        "input[placeholder*='RE-ENTER' i], input[placeholder*='CONFIRM' i], input[name*='reenter' i], input[name*='confirm' i], input[id*='reenter' i], input[id*='confirm' i]"
+    )
+    passport_inputs = page.locator(
+        "input[name*='passport' i], input[id*='passport' i], input[placeholder*='Passport' i]"
+    )
+
+    first_filled = False
+    for i in range(passport_inputs.count()):
+        cand = passport_inputs.nth(i)
+        ph = (cand.get_attribute("placeholder") or "").lower()
+        nm = (cand.get_attribute("name") or "").lower()
+        iid = (cand.get_attribute("id") or "").lower()
+        if (
+            "re-enter" not in ph
+            and "reenter" not in nm
+            and "reenter" not in iid
+            and "confirm" not in ph
+            and "confirm" not in nm
+        ):
+            if cand.is_visible():
+                fill_text(cand, p_val)
+                first_filled = True
+                break
+
+    if not first_filled and reenter.count() > 0:
+        all_texts = page.locator("input[type='text']:visible")
+        for idx_t in range(all_texts.count()):
+            ph_t = (all_texts.nth(idx_t).get_attribute("placeholder") or "").lower()
+            if ("re-enter" in ph_t or "confirm" in ph_t) and idx_t > 0:
+                fill_text(all_texts.nth(idx_t - 1), p_val)
+                break
+
+    if reenter.count() > 0:
+        fill_text(reenter.first, p_val)
+    else:
+        for i in range(passport_inputs.count()):
+            cand = passport_inputs.nth(i)
+            ph = (cand.get_attribute("placeholder") or "").lower()
+            nm = (cand.get_attribute("name") or "").lower()
+            iid = (cand.get_attribute("id") or "").lower()
+            if ("re-enter" in ph or "reenter" in nm or "reenter" in iid or "confirm" in ph) and cand.is_visible():
+                fill_text(cand, p_val)
+                break
 
 
 def select_relationship_father(select_locator):
@@ -106,22 +198,118 @@ def copy_address_to_nok(page, addr1, addr2, addr3):
         pass
 
 
-def has_registration_error(page):
+def auto_close_all_modals(page):
+    closed_any = False
     try:
-        body_text = (page.locator("body").inner_text() or "").lower()
-        alerts = page.locator(
-            ".alert, .alert-danger, .text-danger, .error, .help-block, [class*='error' i], [class*='invalid' i]"
+        page.wait_for_timeout(500)
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+        except Exception:
+            pass
+
+        close_candidates = [
+            page.locator("button:visible, span:visible, a:visible, i:visible").filter(
+                has_text=re.compile(r"^\s*(×|x|close|ok)\s*$", re.I)
+            ),
+            page.locator(
+                ".modal:visible .close, .modal:visible [data-dismiss='modal'], .modal:visible [data-bs-dismiss='modal']"
+            ),
+            page.locator("[role='dialog']:visible button, [class*='modal' i]:visible button, [class*='popup' i]:visible button"),
+            page.locator(".swal2-container:visible button"),
+        ]
+
+        for loc in close_candidates:
+            count = loc.count()
+            for i in range(count):
+                el = loc.nth(i)
+                try:
+                    if el.is_visible():
+                        el.click(force=True, timeout=2000)
+                        closed_any = True
+                        page.wait_for_timeout(300)
+                except Exception:
+                    pass
+
+        page.evaluate(
+            """() => {
+                document.querySelectorAll('.modal.in, .modal.show, [role="dialog"]').forEach(m => {
+                    const btn = m.querySelector('.close, [data-dismiss="modal"], [data-bs-dismiss="modal"], button');
+                    if (btn) btn.click();
+                    m.style.display = 'none';
+                    m.classList.remove('in', 'show');
+                });
+                document.querySelectorAll('.modal-backdrop').forEach(b => b.remove());
+                document.body.classList.remove('modal-open');
+                document.body.style.overflow = 'auto';
+            }"""
         )
-        for i in range(alerts.count()):
-            txt = (alerts.nth(i).inner_text() or "").strip()
-            if txt and len(txt) > 2:
-                return True, txt
-        for key in ["19 months", "invalid", "already exist", "already registered", "expired", "must be"]:
-            if key in body_text:
-                return True, key
     except Exception:
         pass
-    return False, ""
+    return closed_any
+
+
+def evaluate_submit_result(page):
+    """
+    সাবমিটের পর সত্যিকারের এরর বা সাকসেস নির্ণয় করে (পেজের স্থায়ী ব্যানারকে এরর ধরে না)।
+    রিটার্ন: (is_success, status_text)
+    """
+    try:
+        page.wait_for_timeout(800)
+
+        modal_texts = []
+        modals = page.locator(".modal:visible, [role='dialog']:visible, .swal2-popup:visible, [class*='toast' i]:visible")
+        for i in range(modals.count()):
+            t = (modals.nth(i).inner_text() or "").strip()
+            if t:
+                modal_texts.append(t)
+        combined_modal = " ".join(modal_texts).lower()
+
+        if "already exists" in combined_modal or "already exist" in combined_modal:
+            auto_close_all_modals(page)
+            return False, "FAILED: Passport already exists"
+
+        if "already registered" in combined_modal:
+            auto_close_all_modals(page)
+            return False, "FAILED: Already registered"
+
+        if any(k in combined_modal for k in ["success", "successfully", "created", "registered"]):
+            auto_close_all_modals(page)
+            return True, "DONE"
+
+        auto_close_all_modals(page)
+
+        field_errors = page.locator(
+            ".alert-danger:visible, .text-danger:visible, .help-block:visible, .error:visible, .invalid-feedback:visible"
+        )
+        for i in range(field_errors.count()):
+            err_txt = (field_errors.nth(i).inner_text() or "").strip()
+            if err_txt and len(err_txt) > 2:
+                lower_err = err_txt.lower()
+                if "passport validity must be at least 19 months" in lower_err and len(err_txt) < 95:
+                    continue
+                if "already exists" in lower_err or "already exist" in lower_err:
+                    return False, "FAILED: Passport already exists"
+                return False, f"FAILED: {err_txt.replace(chr(10), ' ')[:45]}"
+
+        return True, "DONE"
+
+    except Exception as e:
+        auto_close_all_modals(page)
+        return False, f"FAILED: {str(e)[:40]}"
+
+
+def should_skip_row(reg_status):
+    st = str(reg_status).strip().upper()
+    if not st or st == "NAN":
+        return False
+    if st in ["DONE", "REGISTERED"] or st.startswith("DONE") or st.startswith("REGISTERED"):
+        return True
+    if st.startswith("SKIPPED"):
+        return True
+    if st.startswith("FAILED"):
+        return not RETRY_FAILED
+    return False
 
 
 with sync_playwright() as p:
@@ -133,7 +321,9 @@ with sync_playwright() as p:
         passport = str(row.get("Passport No", "")).strip()
         reg_status = str(row.get("Reg Status", "")).strip()
 
-        if reg_status.startswith("REGISTERED") or reg_status.startswith("FAILED") or reg_status.startswith("SKIPPED"):
+        if should_skip_row(reg_status):
+            if passport:
+                print(f"[{idx + 1}] ({passport}) Already {reg_status} — skipping.")
             continue
 
         missing_fields = get_missing_required_fields(row)
@@ -142,19 +332,21 @@ with sync_playwright() as p:
             missing_str = ", ".join(missing_fields)
             print(f"[{idx + 1}] ({label_id}) Registration stopped for this record. Missing required data: {missing_str}")
             df.at[idx, "Reg Status"] = f"SKIPPED: Missing {missing_str}"
-            df.to_excel(EXCEL_FILE, index=False)
+            save_excel_safe(df)
             continue
 
         print(f"[{idx + 1}] রেজিস্ট্রেশন শুরু: {passport} ...")
 
         try:
+            auto_close_all_modals(page)
+
             father_name = str(row.get("Father's Name", "")).strip()
-            contact_no = str(row.get("Contact Number", "")).strip()
+            contact_no = normalize_phone_number(row.get("Contact Number", ""))
             addr1 = str(row.get("Address 1", "")).strip()
             addr2 = str(row.get("Address 2", "")).strip()
             addr3 = str(row.get("Address 3", "")).strip()
 
-            # ১. Worker Details (Document Country Issue ও ZIP Code ছোঁয়া হবে না)
+            # ১. Worker Details
             fill_text(page.locator("input[name*='name' i], input[id*='name' i]").first, row.get("Name", ""))
 
             gender = str(row.get("Gender", "")).strip().lower()
@@ -164,21 +356,17 @@ with sync_playwright() as p:
                 except Exception:
                     pass
 
-            date_inputs = page.locator("input[placeholder='dd/MM/yyyy']")
+            date_inputs = page.locator("input[placeholder='dd/MM/yyyy']:visible")
             if date_inputs.count() >= 3:
-                fill_date(date_inputs.nth(0), row.get("Date of Birth", ""))
-                fill_date(date_inputs.nth(1), row.get("Passport Issue Date", ""))
-                fill_date(date_inputs.nth(2), row.get("Passport Expiry Date", ""))
+                fill_date_box(date_inputs.nth(0), row.get("Date of Birth", ""))
+                fill_date_box(date_inputs.nth(1), row.get("Passport Issue Date", ""))
+                fill_date_box(date_inputs.nth(2), row.get("Passport Expiry Date", ""))
 
             contact_inputs = page.locator("input[placeholder*='60122' i], input[name*='contact' i]")
             if contact_inputs.count() >= 1:
                 fill_text(contact_inputs.nth(0), contact_no)
 
-            reenter_input = page.locator("input[placeholder='RE-ENTER PASSPORT NO.']")
-            if reenter_input.count() > 0:
-                passport_main_input = reenter_input.locator("..").locator("..").locator("input").nth(0)
-                fill_text(passport_main_input, passport)
-                fill_text(reenter_input, passport)
+            fill_passport_twice(page, passport)
 
             fill_text(page.locator("input[name*='father' i], input[id*='father' i]").first, father_name)
 
@@ -188,7 +376,7 @@ with sync_playwright() as p:
                 fill_text(addr_inputs.nth(1), addr2)
                 fill_text(addr_inputs.nth(2), addr3)
 
-            # ২. Next of Kin Details (Excel ছাড়াই ওপরের ডেটা ও FATHER সিলেক্ট)
+            # ২. Next of Kin Details
             nok_name_input = page.locator("input[name*='kin' i][name*='name' i], input[id*='kin' i][id*='name' i]")
             if nok_name_input.count() > 0:
                 fill_text(nok_name_input, father_name)
@@ -213,34 +401,32 @@ with sync_playwright() as p:
 
             copy_address_to_nok(page, addr1, addr2, addr3)
 
-            # ৩. সাবমিট ও এরর হ্যান্ডলিং
+            # ৩. সাবমিট, অটো-ক্লোজ ও স্ট্যাটাস আপডেট
             if AUTO_SUBMIT:
                 page.get_by_role("button", name="Create & Next").click(timeout=10000)
-                page.wait_for_timeout(1800)
+                is_ok, final_status = evaluate_submit_result(page)
 
-                err_found, err_msg = has_registration_error(page)
-                if err_found:
-                    print(f" -> রেজিস্ট্রেশন হয়নি ({passport}): {err_msg} — পরেরটিতে যাচ্ছে।")
-                    df.at[idx, "Reg Status"] = f"FAILED: {err_msg[:40]}"
-                    df.to_excel(EXCEL_FILE, index=False)
+                df.at[idx, "Reg Status"] = final_status
+                save_excel_safe(df)
+
+                if is_ok:
+                    print(f" -> সম্পন্ন হয়েছে (DONE): {passport}")
+                else:
+                    print(f" -> রেজিস্ট্রেশন হয়নি ({passport}): {final_status} — পরেরটিতে যাচ্ছে।")
                     reset_btn = page.get_by_role("button", name="Reset")
                     if reset_btn.count() > 0:
                         reset_btn.first.click(force=True, timeout=5000)
                         page.wait_for_timeout(800)
-                    continue
-
-                df.at[idx, "Reg Status"] = "REGISTERED"
-                df.to_excel(EXCEL_FILE, index=False)
-                print(f" -> সম্পন্ন হয়েছে: {passport}")
             else:
-                print(" -> ফর্ম পূরণ হয়েছে (AUTO_SUBMIT=False থাকায় সাবমিট করা হয়নি)।")
+                print(" -> ফর্ম পূরণ হয়েছে (AUTO_SUBMIT=False থাকায় সাবমিট করা হয়নি)।")
                 break
 
         except Exception as e:
             print(f" -> এরর ({passport}): {e} — পরেরটিতে যাচ্ছে।")
             df.at[idx, "Reg Status"] = "FAILED"
-            df.to_excel(EXCEL_FILE, index=False)
+            save_excel_safe(df)
             try:
+                auto_close_all_modals(page)
                 reset_btn = page.get_by_role("button", name="Reset")
                 if reset_btn.count() > 0:
                     reset_btn.first.click(force=True, timeout=5000)
